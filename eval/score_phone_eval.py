@@ -86,6 +86,14 @@ their they them there these those then than into about after before only use usi
 registration business tax loan licence license permit office online form fee amount month year""".split())
 
 
+def repeats(answer):
+    """True when the model looped: some sentence, clause or list line (8+ characters) appears 3+ times."""
+    text = model_text(answer).replace("**", " ")
+    parts = [re.sub(r"^[\s>*\d.)-]+", "", p).strip().lower() for p in re.split(r"[.!?:;]\s+|\n+", text)]
+    parts = [p for p in parts if len(p) >= 8]
+    return any(parts.count(p) >= 3 for p in set(parts))
+
+
 def model_text(answer):
     """The model's own words: drop the app footer, figure-check notes and app-added prefixes."""
     body = (answer or "").split("\n\n---\n")[0]
@@ -128,6 +136,7 @@ def load_run(path, tests, split):
         r["domain"] = t["domain"]
         r["split"] = t["split"]
         r["answer_language"] = answer_language(r.get("answer", "")) if r.get("model") == "yes" else ""
+        r["looped"] = repeats(r.get("answer", "")) if r.get("model") == "yes" else False
     return rows
 
 
@@ -135,6 +144,13 @@ def run_label(rows, path):
     model = rows[0].get("model_file") or "phone model"
     mode = rows[0].get("answer_mode")
     mode = {"operator": "operator language", "en": "English"}.get(mode, "as logged")
+    rp = rows[0].get("repeat_penalty", 1.0)
+    if rp != 1.0:
+        mode += f", rp {rp:g}"
+    if rows[0].get("pipeline", "full") != "full":
+        mode += f", {rows[0]['pipeline']} baseline"
+    if rows[0].get("paired_sw"):
+        mode += ", paired"
     return model, mode, os.path.basename(path)
 
 
@@ -190,10 +206,14 @@ def report(rows, path, out):
     if sw_n:
         print(f"  Kiswahili questions answered in Kiswahili: {fmt_share(sw_ok)}")
 
-    print("\nRouting outcome by language")
-    for lang in ("en", "sw"):
-        rs = [r for r in rows if r["lang"] == lang]
-        print(f"  {lang}  " + "  ".join(f"{o} {sum(r['outcome'] == o for r in rs) / max(len(rs), 1):.0%}" for o in OUTCOMES))
+    if rows[0].get("pipeline", "full") != "full":
+        print("\nRouting outcome: not applicable (baseline run, no router)")
+    else:
+        print("\nRouting outcome by language")
+        for lang in ("en", "sw"):
+            rs = [r for r in rows if r["lang"] == lang]
+            print(f"  {lang}  " + "  ".join(f"{o} {sum(r['outcome'] == o for r in rs) / max(len(rs), 1):.0%}"
+                                          for o in OUTCOMES))
 
     # ---------------- parity (first pass)
     first = {(r["id"], r["lang"]): r for r in rows if r.get("pass", 1) == passes[0]}
@@ -263,7 +283,7 @@ def report(rows, path, out):
 
 def write_csv(rows, out):
     cols = ["run", "model_file", "answer_mode", "pass", "split", "id", "lang", "domain", "question", "route",
-            "topic", "suggest", "outcome", "verdict", "model", "answer_language", "total_ms", "ttft_ms",
+            "topic", "suggest", "outcome", "verdict", "model", "answer_language", "looped", "total_ms", "ttft_ms",
             "gen_tokens", "decode_tps", "pss_mb", "avail_mb", "battery_c", "thermal", "answer"]
     with open(out, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
@@ -276,8 +296,8 @@ def write_csv(rows, out):
 def compare(runs):
     """runs = [(path, rows)]. One line per run: the numbers the base-model choice rests on."""
     print("Model comparison (model-written answers only; instant answers are the same for every model)\n")
-    head = (f"  {'model':<34}{'answers in':<19}{'n':>5}{'sw->sw':>8}{'en->en':>8}"
-            f"{'acc en':>8}{'acc sw':>8}{'median s':>10}{'tok/s':>7}")
+    head = (f"  {'model':<34}{'answers in':<36}{'n':>5}{'sw->sw':>8}{'en->en':>8}"
+            f"{'acc en':>8}{'acc sw':>8}{'looped':>8}{'median s':>10}{'tok/s':>7}")
     print(head)
     print("  " + "-" * (len(head) - 2))
     for path, rows in runs:
@@ -292,10 +312,12 @@ def compare(runs):
         med = f"{statistics.median(r['total_ms'] for r in m) / 1000:.1f}" if m else "-"
         tps = [r["decode_tps"] for r in m if r.get("decode_tps", 0) > 0]
         tps = f"{statistics.median(tps):.1f}" if tps else "-"
-        print(f"  {model[:33]:<34}{mode:<19}{len(m):>5}{fmt_share(sw_ok):>8}{fmt_share(en_ok):>8}"
-              f"{acc('en'):>8}{acc('sw'):>8}{med:>10}{tps:>7}")
+        print(f"  {model[:33]:<34}{mode:<36}{len(m):>5}{fmt_share(sw_ok):>8}{fmt_share(en_ok):>8}"
+              f"{acc('en'):>8}{acc('sw'):>8}{fmt_share(sum(r['looped'] for r in m) / len(m) if m else None):>8}"
+              f"{med:>10}{tps:>7}")
     print("\n  sw->sw = Kiswahili questions answered in Kiswahili; en->en = English questions answered in English")
-    print("  acc = accurate / scored (rows with must_contain); laptop speed is not phone speed")
+    print("  acc = accurate / scored (rows with must_contain); looped = a sentence repeated 3+ times")
+    print("  laptop speed is not phone speed")
     print("  The language check counts common words only: read the samples (--samples) before choosing.")
 
 
@@ -321,7 +343,8 @@ def write_samples(runs, path, n):
             f.write(f"## {qid}: {q}\n\n")
             for label, fr in by_run:
                 r = fr.get(qid)
-                f.write(f"**{label}** · detected: {r['answer_language'] if r else '-'}\n\n")
+                f.write(f"**{label}** · detected: {r['answer_language'] if r else '-'}"
+                        f"{' · LOOPED' if r and r['looped'] else ''}\n\n")
                 text = model_text(r["answer"]).strip() if r else "*(not in this run)*"
                 f.write("> " + text.replace("\n", "\n> ") + "\n\n")
                 f.write("Lugha: ______  Usahihi: ______\n\n")
@@ -344,8 +367,11 @@ def main():
     for p in a.runs:
         rows = load_run(p, tests, a.split)
         if not rows:
-            raise SystemExit(f"{p}: no answers match the test set (or the split).")
+            print(f"Skipping {p}: no answers in it that match the test set (or the split).")
+            continue
         runs.append((p, rows))
+    if not runs:
+        raise SystemExit("No answers to score.")
 
     if len(runs) == 1:
         print(f"Split {a.split}")

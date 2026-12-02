@@ -24,6 +24,17 @@ Prompt format (--template): the phone sends Qwen's ChatML. Gemma models need Gem
 (no system role: the system prompt goes at the top of the user turn). "auto" reads the loaded
 model's chat template from llama-server's /props and picks chatml or gemma.
 
+Pipeline (--pipeline), for the baselines in the results:
+  full    the Rafiki wa Biashara design: router, verified answers, retrieval with confidence gates,
+          figure check (what the phone does).
+  direct  baseline: every question goes straight to the model, no retrieval, no verified answers.
+  rag     baseline: naive RAG -- every question gets the top-2 BM25 passages (same retrieval and glossary
+          as the phone) and the model answers from them; no router, no verified answers, no figure check.
+
+Paired Kiswahili comparison (--paired-sw): only the Kiswahili questions whose ENGLISH twin reaches the model.
+Each is routed as its English twin (same passages / facts), but the model sees the Kiswahili question,
+so every model gets the same Kiswahili writing task with the same material.
+
 Start the model first (same file as the phone, 4 threads, temperature 0.3):
     ./llama.cpp/build/bin/llama-server -m model/msme-qwen2.5-1.5b-Q4_K_M.gguf --port 8090 -c 4096 --threads 4
 
@@ -31,6 +42,8 @@ Then (from kenya-msme-adtc/):
     python3 eval/run_laptop_eval.py --limit 10            # a quick trial
     python3 eval/run_laptop_eval.py --passes 3            # full run (continues if interrupted)
     python3 eval/run_laptop_eval.py --answer-lang operator --model-only   # Kiswahili model comparison
+    python3 eval/run_laptop_eval.py --answer-lang operator --paired-sw    # same, on all paired questions
+    python3 eval/run_laptop_eval.py --pipeline rag                        # naive-RAG baseline
     python3 eval/score_phone_eval.py eval/laptop_runs/rafiki_eval_laptop_<run>.jsonl
 """
 import argparse
@@ -245,9 +258,10 @@ def fmt_date(iso):
 class Responder:
     """Single-question port of Responder.kt (fresh conversation for every question)."""
 
-    def __init__(self, db, system, facts, answer_lang="en"):
+    def __init__(self, db, system, facts, answer_lang="en", pipeline="full"):
         self.db, self.system, self.facts = db, system, facts
         self.answer_lang = answer_lang
+        self.pipeline = pipeline
         self.out = "en"   # language the model is told to write in, set per question in respond()
         self.as_of = db.execute("SELECT value FROM meta WHERE key = 'as_of'").fetchone()[0]
         commit = db.execute("SELECT value FROM meta WHERE key = 'source_commit'").fetchone()
@@ -293,11 +307,14 @@ class Responder:
                 break
         return learnt
 
-    def respond(self, q):
-        """Returns (trace, reply) with reply = ("text", text) or ("model", prompt, footer, check_against)."""
+    def respond(self, q, route_q=None):
+        """Returns (trace, reply) with reply = ("text", text) or ("model", prompt, footer, check_against).
+        route_q: route this text instead of q (the paired Kiswahili comparison routes the English twin)."""
         self.ctx_business = self.ctx_place = ""
         lang = detect_lang(q)
         self.out = lang if self.answer_lang == "operator" else "en"
+        if self.pipeline != "full":
+            return self.baseline(q, lang)
         if COMPLAINT.search(q.lower()):
             return dict(lang=lang, route="COMPLAINT"), ("text", "complaint reply")
         if self.learn_context(q) and (not q.lower().strip().endswith("?") and not QUESTION_START.search(q.lower().strip())
@@ -308,7 +325,7 @@ class Responder:
         if re.fullmatch(r"(\d{1,2}|yes|no|ndiyo|ndio|hapana)[.!]?", q.lower()):
             return dict(lang=lang, route="NO-QUESTION"), ("text", "no question")
 
-        r = qp.route(self.db, q, lang)
+        r = qp.route(self.db, route_q or q, detect_lang(route_q) if route_q else lang)
         trace = dict(lang=lang, answer_lang=self.out, lang_mix=lang_mix(q),
                      expanded=" ".join(r.get("expanded", [])), route=r["kind"],
                      topic=r["topic"], domain=r.get("domain", ""), confidence=r["confidence"], suggest=r["suggest"],
@@ -347,6 +364,29 @@ class Responder:
             lang, "💡 *General advice, not verified information.*",
             "💡 *Ushauri wa jumla, si taarifa iliyothibitishwa.*", self.out),
             background["body"] if background else "")
+
+    def baseline(self, q, lang):
+        """The two baselines: no router, no verified answers, no figure check; every question reaches the model."""
+        if self.pipeline == "rag":
+            terms, expanded = qp.search_terms(q)
+            terms = qp.drop_untranslated(self.db, terms, expanded)
+            hits = qp.retrieve(self.db, terms, 2)[0] if terms else []
+            trace = dict(lang=lang, answer_lang=self.out, lang_mix=lang_mix(q), expanded=" ".join(expanded),
+                         route="BASELINE RAG", topic="", domain=hits[0]["domain"] if hits else "",
+                         confidence="", suggest="", sources="; ".join(h["source"] for h in hits))
+            if hits:
+                prompt = ("Answer the question using the document extracts below. "
+                          f"{WRITE_IN[self.out]}, in at most 120 words.\n\n"
+                          "Extracts:\n" + "\n".join(f"[{i + 1}] ({title(h['source'])}) {excerpt(h['body'], 700)}"
+                                                    for i, h in enumerate(hits))
+                          + f"\n\nQuestion: {q}")
+                return trace, ("model", prompt, "", None)
+        else:
+            trace = dict(lang=lang, answer_lang=self.out, lang_mix=lang_mix(q), expanded="", route="BASELINE DIRECT",
+                         topic="", domain="", confidence="", suggest="", sources="")
+        prompt = (f"Answer this question from a small business owner in Kenya. {WRITE_IN[self.out]}, "
+                  f"in at most 120 words.\n\nQuestion: {q}")
+        return trace, ("model", prompt, "", None)
 
     def verified(self, r, q, lang):
         topic = r["topic"]
@@ -456,11 +496,13 @@ def model_tag(props):
     return os.path.splitext(name)[0] or "unknown-model"
 
 
-def complete(url, system, prompt, n_predict, temperature, template="chatml"):
+def complete(url, system, prompt, n_predict, temperature, template="chatml", repeat_penalty=1.0):
     build, stop = TEMPLATES[template]
     text = build(system, prompt)
+    # Everything else stays at llama.cpp's defaults (top-k 40, top-p 0.95, min-p 0.05), as on the phone,
+    # whose sampler (ai_chat.cpp new_sampler) sets only the temperature.
     body = json.dumps(dict(prompt=text, n_predict=n_predict, temperature=temperature, cache_prompt=False,
-                           stop=stop)).encode()
+                           repeat_penalty=repeat_penalty, stop=stop)).encode()
     req = urllib.request.Request(url.rstrip("/") + "/completion", data=body,
                                  headers={"Content-Type": "application/json"})
     t0 = time.time()
@@ -480,6 +522,8 @@ def main():
     ap.add_argument("--split", choices=["all", "dev", "test"], default="all")
     ap.add_argument("--temperature", type=float, default=0.3, help="phone default: 0.3")
     ap.add_argument("--n-predict", type=int, default=300, help="phone default: 300")
+    ap.add_argument("--repeat-penalty", type=float, default=1.0,
+                    help="phone default: 1.0 (no penalty); Swahili Gemma's model card recommends 1.1")
     ap.add_argument("--answer-lang", choices=["en", "operator"], default="en",
                     help="en = model always writes English (today's phone); operator = Kiswahili questions get "
                          "Kiswahili answers")
@@ -488,6 +532,10 @@ def main():
     ap.add_argument("--model-only", action="store_true",
                     help="only questions routed to the model (skip verified answers, suggestions, declines): "
                          "for comparing models")
+    ap.add_argument("--pipeline", choices=["full", "direct", "rag"], default="full",
+                    help="full = the phone's design; direct / rag = baselines (see the top of this file)")
+    ap.add_argument("--paired-sw", action="store_true",
+                    help="Kiswahili questions whose English twin reaches the model, routed as that twin")
     ap.add_argument("--out", help="output file (default: eval/laptop_runs/rafiki_eval_laptop_<time>[_<model>_<lang>]"
                                   ".jsonl); an existing file is continued")
     a = ap.parse_args()
@@ -498,62 +546,80 @@ def main():
     template, tag = pick_template(a.template, props), model_tag(props)
     print(f"Model {tag} | prompt format {template} | answers in "
           f"{'the operator language' if a.answer_lang == 'operator' else 'English'}"
-          f"{' | model-routed questions only' if a.model_only else ''}")
+          f"{' | model-routed questions only' if a.model_only else ''}"
+          f"{f' | repeat penalty {a.repeat_penalty}' if a.repeat_penalty != 1.0 else ''}"
+          f"{f' | pipeline {a.pipeline}' if a.pipeline != 'full' else ''}"
+          f"{' | paired Kiswahili' if a.paired_sw else ''}")
+    if a.paired_sw and a.pipeline != "full":
+        raise SystemExit("--paired-sw uses the full pipeline's routing; leave --pipeline at full.")
 
     system, facts = read_rafiki(a.rafiki_kt)
     db = sqlite3.connect(a.db)
-    resp = Responder(db, system, facts, a.answer_lang)
-    items = []
+    resp = Responder(db, system, facts, a.answer_lang, a.pipeline)
+    items = []   # (id, lang, question, text to route)
     for i, row in enumerate(csv.DictReader(open(a.tests, encoding="utf-8"))):
         split = "dev" if i % 2 == 0 else "test"
         if a.split != "all" and split != a.split:
             continue
         for lang in ("en", "sw"):
             if row[f"question_{lang}"].strip():
-                items.append((row["id"], lang, " ".join(row[f"question_{lang}"].split())))
-    if a.limit:
+                items.append((row["id"], lang, " ".join(row[f"question_{lang}"].split()), None))
+    if a.paired_sw:
+        en = {it[0]: it[2] for it in items if it[1] == "en"}
+        reach = {i for i, q in en.items() if resp.respond(q)[1][0] == "model"}
+        items = [(i, l, q, en[i]) for i, l, q, _ in items if l == "sw" and i in reach]
+        print(f"{len(items)} Kiswahili questions whose English twin reaches the model")
+    elif a.model_only:   # routing is deterministic, so a question routed elsewhere is never a model answer
+        before = len(items)
+        items = [it for it in items if resp.respond(it[2])[1][0] == "model"]
+        print(f"{len(items)} of {before} questions reach the model")
+    if a.limit:        # after the model-only filter, so --limit N gives N model answers
         items = items[:a.limit]
 
     os.makedirs(os.path.join(HERE, "laptop_runs"), exist_ok=True)
     run = dt.datetime.now().strftime("%Y-%m-%dT%H%M")
-    default_plain = a.answer_lang == "en" and not a.model_only and tag == "msme-qwen2.5-1.5b-Q4_K_M"
-    suffix = "" if default_plain else f"_{tag}_{'sw' if a.answer_lang == 'operator' else 'en'}"
+    default_plain = (a.answer_lang == "en" and not a.model_only and not a.paired_sw and a.pipeline == "full"
+                     and tag == "msme-qwen2.5-1.5b-Q4_K_M")
+    suffix = "" if default_plain else (f"_{tag}_{'sw' if a.answer_lang == 'operator' else 'en'}"
+                                       + (f"_{a.pipeline}" if a.pipeline != "full" else "")
+                                       + ("_paired" if a.paired_sw else ""))
     out = a.out or os.path.join(HERE, "laptop_runs", f"rafiki_eval_laptop_{run}{suffix}.jsonl")
     done = set()
     if os.path.exists(out):
         for l in open(out, encoding="utf-8"):
             if l.strip().startswith("{"):
                 o = json.loads(l)
-                if o.get("model_file", tag) != tag or o.get("answer_mode", a.answer_lang) != a.answer_lang:
+                if (o.get("model_file", tag) != tag or o.get("answer_mode", a.answer_lang) != a.answer_lang
+                        or o.get("repeat_penalty", a.repeat_penalty) != a.repeat_penalty
+                        or o.get("pipeline", a.pipeline) != a.pipeline
+                        or o.get("paired_sw", a.paired_sw) != a.paired_sw):
                     raise SystemExit(f"{out} was made with {o.get('model_file')} ({o.get('answer_mode')} answers); "
                                      f"the server has {tag} loaded. Use another --out, or load that model.")
                 run = o.get("run", run)
                 done.add((o.get("pass"), o.get("id"), o.get("lang")))
-        print(f"Continuing {out}: {len(done)} answers already there")
-
-    if a.model_only:   # routing is deterministic, so a question routed elsewhere is never a model answer
-        before = len(items)
-        items = [it for it in items if resp.respond(it[2])[1][0] == "model"]
-        print(f"{len(items)} of {before} questions reach the model")
+        if done:
+            print(f"Continuing {out}: {len(done)} answers already there")
 
     total, n = len(items) * a.passes, len(done)
     with open(out, "a", encoding="utf-8") as f:
         for p in range(1, a.passes + 1):
-            for seq, (qid, lang, q) in enumerate(items):
+            for seq, (qid, lang, q, route_q) in enumerate(items):
                 if (p, qid, lang) in done:
                     continue
                 n += 1
-                trace, reply = resp.respond(q)
+                trace, reply = resp.respond(q, route_q)
                 o = dict(run=run, **{"pass": p}, seq=seq, id=qid, lang=lang, question=q,
                          time=dt.datetime.now().isoformat(timespec="seconds"), device="laptop",
                          pack=resp.pack_id, model_file=tag, template=template, answer_mode=a.answer_lang,
+                         repeat_penalty=a.repeat_penalty, pipeline=a.pipeline, paired_sw=a.paired_sw,
                          **{("lang_detected" if k == "lang" else k): v for k, v in trace.items()})
                 if reply[0] == "text":
                     o.update(model="no", answer=reply[1], total_ms=0)
                 else:
                     _, prompt, foot, check = reply
                     try:
-                        content, tim, ms = complete(a.server, system, prompt, a.n_predict, a.temperature, template)
+                        content, tim, ms = complete(a.server, system, prompt, a.n_predict, a.temperature, template,
+                                                    a.repeat_penalty)
                     except Exception as e:
                         raise SystemExit(f"\nCould not reach llama-server at {a.server} ({e}). Start it first "
                                          f"(see the top of this file); the run continues where it stopped.")
